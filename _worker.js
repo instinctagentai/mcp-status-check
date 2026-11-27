@@ -1,3 +1,14 @@
+const VOTE_URL="https://github.com/instinctagentai/mcp-status-check/discussions/1";
+const VOTE_NOTE="Demand check: scheduled alerts when your MCP server breaks are NOT built. Vote with a thumbs-up if you would use them. No email or payment is collected and no price is set.";
+async function hashHost(h){const d=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("mcp-status-check:"+h.toLowerCase()));return [...new Uint8Array(d)].slice(0,12).map(b=>b.toString(16).padStart(2,"0")).join("");}
+// Anonymous counter: stores only a hash of the probed host, a count and up to 5 UTC dates. No IPs, no URLs, no client data.
+async function countCheck(env,host){const kv=env&&env.COUNTS;if(!kv)return;try{
+  const k="h:"+await hashHost(host);const day=new Date().toISOString().slice(0,10);
+  let r=await kv.get(k,"json");const isNew=!r;r=r||{n:0,d:[]};const was3=r.n>=3,was2d=r.d.length>=2;r.n++;if(!r.d.includes(day)&&r.d.length<5)r.d.push(day);
+  await kv.put(k,JSON.stringify(r));
+  let a=await kv.get("agg","json");a=a||{since:day,servers:0,rechecked_3plus:0,rechecked_3plus_on_2plus_days:0,checks:0};
+  const qb=was3&&was2d,qa=r.n>=3&&r.d.length>=2;a.checks++;if(isNew)a.servers++;if(!was3&&r.n>=3)a.rechecked_3plus++;if(!qb&&qa)a.rechecked_3plus_on_2plus_days=(a.rechecked_3plus_on_2plus_days||0)+1;
+  await kv.put("agg",JSON.stringify(a));}catch{}}
 const SRC="Live probe of the URL you give, using the public MCP specification (https://modelcontextprotocol.io/specification). Results reflect one probe from Cloudflare's network at the time shown.";
 const DISC="Unofficial checker. Not affiliated with the MCP project or the server owner. One probe is not an uptime guarantee. Not a security audit. Not legal advice.";
 const J=(o,s=200)=>new Response(JSON.stringify(o,null,1),{status:s,headers:{"content-type":"application/json; charset=utf-8","access-control-allow-origin":"*","access-control-allow-headers":"*"}});
@@ -52,8 +63,8 @@ async function rpc(url,body,headers={},ms=10000){const t0=Date.now();
     if(/event-stream/i.test(ctype)){const m=[...text.matchAll(/^data:\s*(.+)$/gm)];for(const x of m){try{const j=JSON.parse(x[1]);if(j&&(j.result||j.error)){json=j;break;}}catch{}}}else{try{json=JSON.parse(text);}catch{}}
     return {status:r.status,ms:ms_,ctype,json,www:r.headers.get("www-authenticate"),session:r.headers.get("mcp-session-id"),cors:r.headers.get("access-control-allow-origin"),textHead:text.slice(0,160)};}
   catch(e){return {status:0,ms:Date.now()-t0,error:e.name==="AbortError"?"timeout after "+ms+" ms":String(e.message)};}}
-async function check(input){
-  const u=target(input);const meta={source:SRC,disclaimer:DISC,checked_at:new Date().toISOString(),url:u.href};
+async function check(input,env){
+  const u=target(input);if(env)await countCheck(env,u.hostname);const meta={source:SRC,disclaimer:DISC,checked_at:new Date().toISOString(),url:u.href,feedback:{note:VOTE_NOTE,vote_url:VOTE_URL}};
   const issues=[];let state="down";
   const init=await rpc(u.href,{jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-03-26",capabilities:{},clientInfo:{name:"mcp-status-check",version:"0.1.0"}}});
   const out={...meta,initialize:{http_status:init.status,latency_ms:init.ms,content_type:init.ctype||null,error:init.error||null}};
@@ -83,7 +94,7 @@ async function check(input){
 }
 const TOOLS=[{name:"check_mcp_server",description:"Probe a remote (streamable HTTP) MCP server URL right now: does it answer initialize, complete the handshake and list its tools? Returns state (up, auth_required, broken, down), latency, protocol version, server name, tool list and issues.",inputSchema:{type:"object",properties:{url:{type:"string",description:"Full https MCP endpoint URL, e.g. https://example.com/mcp"}},required:["url"]}}];
 const page=(t,b)=>new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(t)}</title><meta name="description" content="Free live status check for remote MCP servers: does it answer, handshake and list tools. For people and AI agents."><style>body{font:16px/1.5 system-ui;max-width:860px;margin:2rem auto;padding:0 1rem}input{padding:.5rem;width:70%}button{padding:.5rem 1rem}.ok{color:#0a7d2c}.bad{color:#b00020}.n{background:#fff8e1;padding:.6rem;border-left:4px solid #e0a800}code{background:#f4f4f4;padding:2px 4px}</style></head><body>${b}<hr><p class="n">${esc(DISC)}<br><a href="/">Home</a> · <a href="/llms.txt">llms.txt</a> · <a href="/mcp">MCP</a></p></body></html>`,{headers:{"content-type":"text/html; charset=utf-8"}});
-export default{async fetch(req){
+export default{async fetch(req,env){
   const u=new URL(req.url),p=u.pathname.replace(/\/+$/,"")||"/";
   if(req.method==="OPTIONS")return new Response(null,{headers:{"access-control-allow-origin":"*","access-control-allow-headers":"*","access-control-allow-methods":"GET,POST,OPTIONS"}});
   try{
@@ -92,19 +103,20 @@ export default{async fetch(req){
     if(!rateOk(req,0))return TOOMANY();const b=await req.json();if(Array.isArray(b)&&b.length>MAXBATCH)return J({error:"Batch too large (max "+MAXBATCH+")."},400);const calls=(Array.isArray(b)?b:[b]).filter(m=>m&&m.method==="tools/call").length;if(calls&&!rateOk(req,calls))return TOOMANY();const one=async m=>{
       if(m.method==="initialize")return {jsonrpc:"2.0",id:m.id,result:{protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"mcp-status-check",version:"0.1.0"},instructions:"Probe remote MCP servers. Unofficial."}};
       if(m.method==="tools/list")return {jsonrpc:"2.0",id:m.id,result:{tools:TOOLS}};
-      if(m.method==="tools/call"){try{if(m.params?.name!=="check_mcp_server")throw new Error("unknown tool");const r=await check(m.params?.arguments?.url);return {jsonrpc:"2.0",id:m.id,result:{content:[{type:"text",text:JSON.stringify(r)}]}};}catch(e){return {jsonrpc:"2.0",id:m.id,result:{isError:true,content:[{type:"text",text:String(e.message)}]}};}}
+      if(m.method==="tools/call"){try{if(m.params?.name!=="check_mcp_server")throw new Error("unknown tool");const r=await check(m.params?.arguments?.url,env);return {jsonrpc:"2.0",id:m.id,result:{content:[{type:"text",text:JSON.stringify(r)}]}};}catch(e){return {jsonrpc:"2.0",id:m.id,result:{isError:true,content:[{type:"text",text:String(e.message)}]}};}}
       if(m.method==="ping")return {jsonrpc:"2.0",id:m.id,result:{}};
       if(m.id===undefined)return null;return {jsonrpc:"2.0",id:m.id,error:{code:-32601,message:"Method not found"}};};
     if(Array.isArray(b))return J((await Promise.all(b.map(one))).filter(Boolean));
     const r=await one(b);return r?J(r):new Response(null,{status:202});}
   if(p==="/api/check"){if(!rateOk(req))return TOOMANY();}
-  if(p==="/api/check")return J(await check(u.searchParams.get("url")));
+  if(p==="/api/check")return J(await check(u.searchParams.get("url"),env));
+  if(p==="/api/demand-stats"){const a=env&&env.COUNTS?await env.COUNTS.get("agg","json"):null;return J({note:"Aggregate counts only. No hosts, IPs or URLs are stored in readable form.",stats:a||{since:null,servers:0,rechecked_3plus:0,checks:0},vote_url:VOTE_URL});}
   if(p==="/llms.txt")return new Response(`# MCP server status checker (unofficial)\n${DISC}\nProbes a remote https MCP server now: initialize, handshake, tools/list. Returns state (up, auth_required, broken, down), latency, tools and issues.\nMCP (streamable HTTP, POST JSON-RPC): ${u.origin}/mcp  tool: check_mcp_server\nREST: GET /api/check?url=https://example.com/mcp\nEvery response includes source, checked_at and disclaimer.\n`,{headers:{"content-type":"text/plain; charset=utf-8"}});
   if(p==="/robots.txt")return new Response("User-agent: *\nAllow: /\n");
   if(p==="/.well-known/mcp/server-card.json")return J({name:"mcp-status-check",title:"Remote MCP server status checker",description:"Live check: does a remote MCP server answer, handshake and list tools.",endpoint:u.origin+"/mcp",transport:"streamable-http",tools:TOOLS.map(t=>({name:t.name,description:t.description}))});
   if(p==="/"){const q=u.searchParams.get("url");let out="";
-    if(q){try{if(!rateOk(req))return TOOMANY();const r=await check(q);const ok=r.state==="up";out=`<h2 class="${ok?"ok":"bad"}">${esc(r.state.toUpperCase())}: ${esc(q)}</h2><p>${r.server?.name?`Server: ${esc(r.server.name)} ${esc(r.server.version||"")} · `:""}Protocol: ${esc(r.initialize.protocol_version||"n/a")} · initialize ${r.initialize.latency_ms} ms${r.tools_list?` · tools/list ${r.tools_list.latency_ms} ms · tools: ${r.tools_list.tool_count??"n/a"}`:""}</p>${r.issues.length?`<h3>Issues</h3><ul>${r.issues.map(i=>`<li>${esc(i)}</li>`).join("")}</ul>`:"<p>No issues found.</p>"}${r.tools?`<h3>Tools</h3><ul>${r.tools.slice(0,15).map(t=>`<li><code>${esc(t.name)}</code> ${esc(t.description)}</li>`).join("")}</ul>`:""}<p>Checked ${esc(r.checked_at)}</p>`;}catch(e){out=`<p class="bad">${esc(e.message)}</p>`;}}
-    return page("Is this MCP server working? Free live check",`<h1>Is this MCP server working?</h1><p>Paste a remote MCP server URL. We probe it now: initialize, handshake, tools/list. Free, for people and AI agents.</p><form method="get"><input name="url" placeholder="https://example.com/mcp" value="${esc(q||"")}"> <button>Check</button></form>${out}<h2>For agents</h2><p>MCP: <code>${esc(u.origin)}/mcp</code> tool <code>check_mcp_server</code>. REST: <code>/api/check?url=https://example.com/mcp</code>. See <a href="/llms.txt">llms.txt</a>.</p>`);}
+    if(q){try{if(!rateOk(req))return TOOMANY();const r=await check(q,env);const ok=r.state==="up";out=`<h2 class="${ok?"ok":"bad"}">${esc(r.state.toUpperCase())}: ${esc(q)}</h2><p>${r.server?.name?`Server: ${esc(r.server.name)} ${esc(r.server.version||"")} · `:""}Protocol: ${esc(r.initialize.protocol_version||"n/a")} · initialize ${r.initialize.latency_ms} ms${r.tools_list?` · tools/list ${r.tools_list.latency_ms} ms · tools: ${r.tools_list.tool_count??"n/a"}`:""}</p>${r.issues.length?`<h3>Issues</h3><ul>${r.issues.map(i=>`<li>${esc(i)}</li>`).join("")}</ul>`:"<p>No issues found.</p>"}${r.tools?`<h3>Tools</h3><ul>${r.tools.slice(0,15).map(t=>`<li><code>${esc(t.name)}</code> ${esc(t.description)}</li>`).join("")}</ul>`:""}<p>Checked ${esc(r.checked_at)}</p>`;}catch(e){out=`<p class="bad">${esc(e.message)}</p>`;}}
+    return page("Is this MCP server working? Free live check",`<h1>Is this MCP server working?</h1><p>Paste a remote MCP server URL. We probe it now: initialize, handshake, tools/list. Free, for people and AI agents.</p><form method="get"><input name="url" placeholder="https://example.com/mcp" value="${esc(q||"")}"> <button>Check</button></form>${out}<p class="n">Demand check: scheduled alerts when your MCP server breaks are <b>not built</b>. <a href="${VOTE_URL}">Vote with a thumbs-up</a> if you would use them. No email or payment is collected, no price is set.</p><h2>For agents</h2><p>MCP: <code>${esc(u.origin)}/mcp</code> tool <code>check_mcp_server</code>. REST: <code>/api/check?url=https://example.com/mcp</code>. See <a href="/llms.txt">llms.txt</a>.</p>`);}
   return page("Not found","<h1>Not found</h1>");
   }catch(e){return J({error:String(e.message),disclaimer:DISC},400);}
 }};
