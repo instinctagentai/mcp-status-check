@@ -2,15 +2,56 @@ const SRC="Live probe of the URL you give, using the public MCP specification (h
 const DISC="Unofficial checker. Not affiliated with the MCP project or the server owner. One probe is not an uptime guarantee. Not a security audit. Not legal advice.";
 const J=(o,s=200)=>new Response(JSON.stringify(o,null,1),{status:s,headers:{"content-type":"application/json; charset=utf-8","access-control-allow-origin":"*","access-control-allow-headers":"*"}});
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-function target(input){let s=String(input||"").trim();if(!s)throw new Error("Give the MCP server URL, e.g. ?url=https://example.com/mcp");if(!/^https?:\/\//i.test(s))s="https://"+s;
-  const u=new URL(s);const h=u.hostname;if(u.protocol!=="https:")throw new Error("Only https URLs are probed.");
-  if(h==="localhost"||/^\d+\.\d+\.\d+\.\d+$/.test(h)||h.includes(":")||!h.includes(".")||/\.(local|internal|localhost)$/.test(h))throw new Error("Use a public domain name (no IPs, localhost or internal hosts).");return u;}
-async function rpc(url,body,headers={},ms=10000){const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);const t0=Date.now();
-  try{const r=await fetch(url,{method:"POST",signal:c.signal,redirect:"follow",headers:{"content-type":"application/json",accept:"application/json, text/event-stream","user-agent":"mcp-status-check/0.1 (+https://github.com/instinctagentai/mcp-status-check)",...headers},body:JSON.stringify(body)});
-    const ms_=Date.now()-t0;const ctype=r.headers.get("content-type")||"";let text=(await r.text()).slice(0,400000);let json=null;
+// ---- SSRF guard: public https hosts only, DNS re-check, manual capped redirects, bounded reads, rate limit ----
+const MAXB=262144,MAXREDIR=3,MAXBATCH=5;
+const badV4=a=>{const p=a.split(".").map(Number);if(p.length!==4||p.some(x=>!Number.isInteger(x)||x<0||x>255))return true;const[a0,a1]=p;return a0===0||a0===10||a0===127||(a0===100&&a1>=64&&a1<=127)||(a0===169&&a1===254)||(a0===172&&a1>=16&&a1<=31)||(a0===192&&a1===168)||(a0===192&&a1===0)||(a0===198&&(a1===18||a1===19))||a0>=224;};
+const badV6=a=>{a=a.toLowerCase();return a==="::"||a==="::1"||/^f[cd]/.test(a)||/^fe[89ab]/.test(a)||a.startsWith("::ffff:")||a.startsWith("64:ff9b")||a.startsWith("2001:db8")||a.startsWith("ff");};
+function hostOk(u){
+  if(u.protocol!=="https:")throw new Error("Only https URLs are fetched.");
+  if(u.username||u.password)throw new Error("URLs with credentials are not allowed.");
+  if(u.port&&u.port!=="443")throw new Error("Only the default https port is allowed.");
+  const h=u.hostname.toLowerCase();
+  if(!h.includes(".")||h.includes(":")||h.startsWith("[")||!/^[a-z0-9.-]+$/.test(h)||!/\.[a-z][a-z0-9-]*$/.test(h)||/\.(local|internal|localhost|lan|home|corp|intranet|arpa)$/.test(h)||h==="localhost")throw new Error("Use a public domain name (no IPs, localhost or internal hosts).");
+}
+async function dnsOk(h){
+  let n=0;
+  for(const t of ["A","AAAA"]){
+    const c=new AbortController();const to=setTimeout(()=>c.abort(),3000);
+    try{const r=await fetch("https://cloudflare-dns.com/dns-query?name="+encodeURIComponent(h)+"&type="+t,{headers:{accept:"application/dns-json"},signal:c.signal,redirect:"manual"});
+      const j=await r.json();for(const a of j.Answer||[]){if(a.type===1){n++;if(badV4(a.data))throw new Error("Host resolves to a non-public address.");}if(a.type===28){n++;if(badV6(a.data))throw new Error("Host resolves to a non-public address.");}}
+    }catch(e){if(/non-public/.test(e.message))throw e;throw new Error("Could not verify the host's DNS answer.");}finally{clearTimeout(to);}
+  }
+  if(!n)throw new Error("Host does not resolve.");
+}
+async function safeFetch(url,init,ms){
+  const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);
+  try{let u=new URL(url);
+    for(let i=0;i<=MAXREDIR;i++){hostOk(u);await dnsOk(u.hostname);
+      const r=await fetch(u.href,{...init,signal:c.signal,redirect:"manual"});
+      if(r.status>=300&&r.status<400&&r.headers.get("location")){try{r.body&&r.body.cancel();}catch{}if(i===MAXREDIR)throw new Error("Too many redirects.");u=new URL(r.headers.get("location"),u);init={...init,method:"GET",body:undefined};continue;}
+      r.__final=u.href;r.__signal=c;return r;}
+  }catch(e){clearTimeout(t);throw e;}
+  finally{setTimeout(()=>clearTimeout(t),ms);}
+}
+async function readCapped(r,max=MAXB){
+  if(!r.body)return "";const rd=r.body.getReader();const parts=[];let n=0;
+  while(true){const{done,value}=await rd.read();if(done)break;n+=value.length;if(n>max){parts.push(value.slice(0,value.length-(n-max)));try{await rd.cancel();}catch{}break;}parts.push(value);}
+  const all=new Uint8Array(parts.reduce((a,p)=>a+p.length,0));let o=0;for(const p of parts){all.set(p,o);o+=p.length;}
+  return new TextDecoder().decode(all);
+}
+const RL=new Map();
+function rateOk(req,cost=1,limit=20,win=60000){const ip=req.headers.get("cf-connecting-ip")||"anon";const now=Date.now();
+  if(RL.size>5000)for(const[k,v]of RL)if(now-v.t>win)RL.delete(k);
+  let e=RL.get(ip);if(!e||now-e.t>win){e={t:now,n:0};RL.set(ip,e);}e.n+=cost;return e.n<=limit;}
+const TOOMANY=()=>new Response(JSON.stringify({error:"Rate limit: at most 20 probes per minute per client. Try again shortly."}),{status:429,headers:{"content-type":"application/json","retry-after":"60","access-control-allow-origin":"*"}});
+// ---- end guard ----
+function target(input){let s=String(input||"").trim();if(!s)throw new Error("Give the MCP server URL, e.g. ?url=https://example.com/mcp");if(s.length>2000)throw new Error("URL too long.");if(!/^https?:\/\//i.test(s))s="https://"+s;const u=new URL(s);hostOk(u);return u;}
+async function rpc(url,body,headers={},ms=10000){const t0=Date.now();
+  try{const r=await safeFetch(url,{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream","user-agent":"mcp-status-check/0.1 (+https://github.com/instinctagentai/mcp-status-check)",...headers},body:JSON.stringify(body)},ms);
+    const ms_=Date.now()-t0;const ctype=r.headers.get("content-type")||"";let text=await readCapped(r);let json=null;
     if(/event-stream/i.test(ctype)){const m=[...text.matchAll(/^data:\s*(.+)$/gm)];for(const x of m){try{const j=JSON.parse(x[1]);if(j&&(j.result||j.error)){json=j;break;}}catch{}}}else{try{json=JSON.parse(text);}catch{}}
     return {status:r.status,ms:ms_,ctype,json,www:r.headers.get("www-authenticate"),session:r.headers.get("mcp-session-id"),cors:r.headers.get("access-control-allow-origin"),textHead:text.slice(0,160)};}
-  catch(e){return {status:0,ms:Date.now()-t0,error:e.name==="AbortError"?"timeout after "+ms+" ms":String(e.message)};}finally{clearTimeout(t);}}
+  catch(e){return {status:0,ms:Date.now()-t0,error:e.name==="AbortError"?"timeout after "+ms+" ms":String(e.message)};}}
 async function check(input){
   const u=target(input);const meta={source:SRC,disclaimer:DISC,checked_at:new Date().toISOString(),url:u.href};
   const issues=[];let state="down";
@@ -48,7 +89,7 @@ export default{async fetch(req){
   try{
   if(p==="/mcp"){
     if(req.method==="GET")return J({name:"mcp-status-check",description:"Live status check for remote MCP servers.",transport:"streamable-http (POST JSON-RPC)",tools:TOOLS.map(t=>t.name)});
-    const b=await req.json();const one=async m=>{
+    if(!rateOk(req,0))return TOOMANY();const b=await req.json();if(Array.isArray(b)&&b.length>MAXBATCH)return J({error:"Batch too large (max "+MAXBATCH+")."},400);const calls=(Array.isArray(b)?b:[b]).filter(m=>m&&m.method==="tools/call").length;if(calls&&!rateOk(req,calls))return TOOMANY();const one=async m=>{
       if(m.method==="initialize")return {jsonrpc:"2.0",id:m.id,result:{protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"mcp-status-check",version:"0.1.0"},instructions:"Probe remote MCP servers. Unofficial."}};
       if(m.method==="tools/list")return {jsonrpc:"2.0",id:m.id,result:{tools:TOOLS}};
       if(m.method==="tools/call"){try{if(m.params?.name!=="check_mcp_server")throw new Error("unknown tool");const r=await check(m.params?.arguments?.url);return {jsonrpc:"2.0",id:m.id,result:{content:[{type:"text",text:JSON.stringify(r)}]}};}catch(e){return {jsonrpc:"2.0",id:m.id,result:{isError:true,content:[{type:"text",text:String(e.message)}]}};}}
@@ -56,12 +97,13 @@ export default{async fetch(req){
       if(m.id===undefined)return null;return {jsonrpc:"2.0",id:m.id,error:{code:-32601,message:"Method not found"}};};
     if(Array.isArray(b))return J((await Promise.all(b.map(one))).filter(Boolean));
     const r=await one(b);return r?J(r):new Response(null,{status:202});}
+  if(p==="/api/check"){if(!rateOk(req))return TOOMANY();}
   if(p==="/api/check")return J(await check(u.searchParams.get("url")));
   if(p==="/llms.txt")return new Response(`# MCP server status checker (unofficial)\n${DISC}\nProbes a remote https MCP server now: initialize, handshake, tools/list. Returns state (up, auth_required, broken, down), latency, tools and issues.\nMCP (streamable HTTP, POST JSON-RPC): ${u.origin}/mcp  tool: check_mcp_server\nREST: GET /api/check?url=https://example.com/mcp\nEvery response includes source, checked_at and disclaimer.\n`,{headers:{"content-type":"text/plain; charset=utf-8"}});
   if(p==="/robots.txt")return new Response("User-agent: *\nAllow: /\n");
   if(p==="/.well-known/mcp/server-card.json")return J({name:"mcp-status-check",title:"Remote MCP server status checker",description:"Live check: does a remote MCP server answer, handshake and list tools.",endpoint:u.origin+"/mcp",transport:"streamable-http",tools:TOOLS.map(t=>({name:t.name,description:t.description}))});
   if(p==="/"){const q=u.searchParams.get("url");let out="";
-    if(q){try{const r=await check(q);const ok=r.state==="up";out=`<h2 class="${ok?"ok":"bad"}">${esc(r.state.toUpperCase())}: ${esc(q)}</h2><p>${r.server?.name?`Server: ${esc(r.server.name)} ${esc(r.server.version||"")} · `:""}Protocol: ${esc(r.initialize.protocol_version||"n/a")} · initialize ${r.initialize.latency_ms} ms${r.tools_list?` · tools/list ${r.tools_list.latency_ms} ms · tools: ${r.tools_list.tool_count??"n/a"}`:""}</p>${r.issues.length?`<h3>Issues</h3><ul>${r.issues.map(i=>`<li>${esc(i)}</li>`).join("")}</ul>`:"<p>No issues found.</p>"}${r.tools?`<h3>Tools</h3><ul>${r.tools.slice(0,15).map(t=>`<li><code>${esc(t.name)}</code> ${esc(t.description)}</li>`).join("")}</ul>`:""}<p>Checked ${esc(r.checked_at)}</p>`;}catch(e){out=`<p class="bad">${esc(e.message)}</p>`;}}
+    if(q){try{if(!rateOk(req))return TOOMANY();const r=await check(q);const ok=r.state==="up";out=`<h2 class="${ok?"ok":"bad"}">${esc(r.state.toUpperCase())}: ${esc(q)}</h2><p>${r.server?.name?`Server: ${esc(r.server.name)} ${esc(r.server.version||"")} · `:""}Protocol: ${esc(r.initialize.protocol_version||"n/a")} · initialize ${r.initialize.latency_ms} ms${r.tools_list?` · tools/list ${r.tools_list.latency_ms} ms · tools: ${r.tools_list.tool_count??"n/a"}`:""}</p>${r.issues.length?`<h3>Issues</h3><ul>${r.issues.map(i=>`<li>${esc(i)}</li>`).join("")}</ul>`:"<p>No issues found.</p>"}${r.tools?`<h3>Tools</h3><ul>${r.tools.slice(0,15).map(t=>`<li><code>${esc(t.name)}</code> ${esc(t.description)}</li>`).join("")}</ul>`:""}<p>Checked ${esc(r.checked_at)}</p>`;}catch(e){out=`<p class="bad">${esc(e.message)}</p>`;}}
     return page("Is this MCP server working? Free live check",`<h1>Is this MCP server working?</h1><p>Paste a remote MCP server URL. We probe it now: initialize, handshake, tools/list. Free, for people and AI agents.</p><form method="get"><input name="url" placeholder="https://example.com/mcp" value="${esc(q||"")}"> <button>Check</button></form>${out}<h2>For agents</h2><p>MCP: <code>${esc(u.origin)}/mcp</code> tool <code>check_mcp_server</code>. REST: <code>/api/check?url=https://example.com/mcp</code>. See <a href="/llms.txt">llms.txt</a>.</p>`);}
   return page("Not found","<h1>Not found</h1>");
   }catch(e){return J({error:String(e.message),disclaimer:DISC},400);}
