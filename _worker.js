@@ -1,14 +1,14 @@
 const VOTE_URL="https://github.com/instinctagentai/mcp-status-check/discussions/1";
 const VOTE_NOTE="Demand check: scheduled alerts when your MCP server breaks are NOT built. Vote with a thumbs-up if you would use them. No email or payment is collected and no price is set.";
 async function hashHost(h){const d=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("mcp-status-check:"+h.toLowerCase()));return [...new Uint8Array(d)].slice(0,12).map(b=>b.toString(16).padStart(2,"0")).join("");}
-// Anonymous counter: stores only a hash of the probed host, a count and up to 5 UTC dates. No IPs, no URLs, no client data.
-async function countCheck(env,host){const kv=env&&env.COUNTS;if(!kv)return;try{
-  const k="h:"+await hashHost(host);const day=new Date().toISOString().slice(0,10);
-  let r=await kv.get(k,"json");const isNew=!r;r=r||{n:0,d:[]};const was3=r.n>=3,was2d=r.d.length>=2;r.n++;if(!r.d.includes(day)&&r.d.length<5)r.d.push(day);
-  await kv.put(k,JSON.stringify(r));
-  let a=await kv.get("agg","json");a=a||{since:day,servers:0,rechecked_3plus:0,rechecked_3plus_on_2plus_days:0,checks:0};
-  const qb=was3&&was2d,qa=r.n>=3&&r.d.length>=2;a.checks++;if(isNew)a.servers++;if(!was3&&r.n>=3)a.rechecked_3plus++;if(!qb&&qa)a.rechecked_3plus_on_2plus_days=(a.rechecked_3plus_on_2plus_days||0)+1;
-  await kv.put("agg",JSON.stringify(a));}catch{}}
+// Anonymous counter in D1 (atomic SQL upserts, no shared aggregate key). Stores only a truncated SHA-256 of the probed host, a count and UTC dates. No IPs, URLs or client data. Our own tool hosts are not counted.
+const OWN=new Set(["gulf-open-data.pages.dev","mcp-status-check.pages.dev","a2a-card-check.pages.dev","hts-change-log.pages.dev","api-router.instinctagentai.workers.dev"]);
+async function countCheck(env,host){const db=env&&env.DB;if(!db||OWN.has(host.toLowerCase()))return;try{
+  const k=await hashHost(host);const day=new Date().toISOString().slice(0,10);
+  await db.batch([db.prepare("INSERT INTO hosts(h,n) VALUES(?,1) ON CONFLICT(h) DO UPDATE SET n=n+1").bind(k),db.prepare("INSERT OR IGNORE INTO host_days(h,d) VALUES(?,?)").bind(k,day)]);
+ }catch{try{await db.prepare("INSERT INTO meta(k,v) VALUES('write_errors','1') ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1").run();}catch{}}}
+async function demandStats(env){const db=env&&env.DB;if(!db)return null;
+  const r=await db.prepare("SELECT (SELECT COUNT(*) FROM hosts) servers,(SELECT COALESCE(SUM(n),0) FROM hosts) checks,(SELECT COUNT(*) FROM hosts WHERE n>=3) rechecked_3plus,(SELECT COUNT(*) FROM hosts WHERE n>=3 AND (SELECT COUNT(*) FROM host_days d WHERE d.h=hosts.h)>=2) rechecked_3plus_on_2plus_days,(SELECT v FROM meta WHERE k='measurement_start') measurement_start,COALESCE((SELECT v FROM meta WHERE k='write_errors'),'0') write_errors").first();return r;}
 const SRC="Live probe of the URL you give, using the public MCP specification (https://modelcontextprotocol.io/specification). Results reflect one probe from Cloudflare's network at the time shown.";
 const DISC="Unofficial checker. Not affiliated with the MCP project or the server owner. One probe is not an uptime guarantee. Not a security audit. Not legal advice.";
 const J=(o,s=200)=>new Response(JSON.stringify(o,null,1),{status:s,headers:{"content-type":"application/json; charset=utf-8","access-control-allow-origin":"*","access-control-allow-headers":"*"}});
@@ -110,7 +110,7 @@ export default{async fetch(req,env){
     const r=await one(b);return r?J(r):new Response(null,{status:202});}
   if(p==="/api/check"){if(!rateOk(req))return TOOMANY();}
   if(p==="/api/check")return J(await check(u.searchParams.get("url"),env));
-  if(p==="/api/demand-stats"){const a=env&&env.COUNTS?await env.COUNTS.get("agg","json"):null;return J({note:"Aggregate counts only. No hosts, IPs or URLs are stored in readable form.",stats:a||{since:null,servers:0,rechecked_3plus:0,checks:0},vote_url:VOTE_URL});}
+  if(p==="/api/demand-stats"){const a=await demandStats(env);return J({note:"Aggregate counts only. No hosts, IPs or URLs are stored in readable form.",stats:a||{error:"counter unavailable"},vote_url:VOTE_URL});}
   if(p==="/llms.txt")return new Response(`# MCP server status checker (unofficial)\n${DISC}\nProbes a remote https MCP server now: initialize, handshake, tools/list. Returns state (up, auth_required, broken, down), latency, tools and issues.\nMCP (streamable HTTP, POST JSON-RPC): ${u.origin}/mcp  tool: check_mcp_server\nREST: GET /api/check?url=https://example.com/mcp\nEvery response includes source, checked_at and disclaimer.\n`,{headers:{"content-type":"text/plain; charset=utf-8"}});
   if(p==="/robots.txt")return new Response("User-agent: *\nAllow: /\n");
   if(p==="/.well-known/mcp/server-card.json")return J({name:"mcp-status-check",title:"Remote MCP server status checker",description:"Live check: does a remote MCP server answer, handshake and list tools.",endpoint:u.origin+"/mcp",transport:"streamable-http",tools:TOOLS.map(t=>({name:t.name,description:t.description}))});
